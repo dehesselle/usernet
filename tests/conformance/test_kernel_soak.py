@@ -26,8 +26,9 @@ import time
 
 import pytest
 
-from tests.conformance.conftest import HOST_IP, within
+from tests.conformance.conftest import HOST_IP, STACK_IP, within
 from tests.conformance.test_kernel_tcp import Serve
+from tests.conformance.trace import PacketTrace
 from usernet.runtime.driver import Driver
 
 SECONDS = float(os.environ.get("USERNET_CONFORMANCE_SOAK", "0"))
@@ -59,7 +60,9 @@ async def exchange_handler(reader: asyncio.StreamReader, writer: asyncio.StreamW
 
 
 @pytest.mark.timeout(SECONDS + 300 if SECONDS else 30)
-async def test_mixed_traffic_for_a_long_time(driver: Driver, serve: Serve) -> None:
+async def test_mixed_traffic_for_a_long_time(
+    driver: Driver, serve: Serve, trace: PacketTrace
+) -> None:
     port = await within(5, "the listener", serve(exchange_handler))
     deadline = time.monotonic() + SECONDS
     sizes = [0, 1, 1000, 64 * 1024, 512 * 1024, 2 * 1024 * 1024]
@@ -71,15 +74,26 @@ async def test_mixed_traffic_for_a_long_time(driver: Driver, serve: Serve) -> No
             up, down, salt = rng.choice(sizes), rng.choice(sizes), rng.randrange(2**32)
             outgoing = body(up, salt ^ 0xFFFF)
             stream = await within(15, "a handshake", driver.connect(HOST_IP, port))
-            await within(120, "an upload", stream.write(f"{up} {down} {salt}\n".encode()))
-            await within(120, "an upload", stream.write(outgoing))
-            reply = await within(180, "a download", stream.read_all(limit=down + 100))
-            stream.close()
+            # Looked up now: a connection that fails is gone from the stack.
+            local = driver.stack._tcbs[stream._sid].local_port
+            context = (
+                f"seed {SEED}, worker {index}, exchange {done[index]}, "
+                f"port {local}: up {up}, down {down}"
+            )
+            try:
+                await within(120, "an upload", stream.write(f"{up} {down} {salt}\n".encode()))
+                await within(120, "an upload", stream.write(outgoing))
+                reply = await within(180, "a download", stream.read_all(limit=down + 100))
+                stream.close()
 
-            digest, _, incoming = reply.partition(b"\n")
-            context = f"seed {SEED}, worker {index}, exchange {done[index]}: up {up}, down {down}"
-            assert digest.decode() == hashlib.sha256(outgoing).hexdigest(), f"upload: {context}"
-            assert incoming == body(down, salt), f"download: {context}"
+                digest, _, incoming = reply.partition(b"\n")
+                assert digest.decode() == hashlib.sha256(outgoing).hexdigest(), f"upload: {context}"
+                assert incoming == body(down, salt), f"download: {context}"
+            except (Exception, pytest.fail.Exception):
+                # The trace printed at teardown is the last 400 packets of all
+                # eight workers, and this connection may not be among them.
+                print(trace.dump_connection(STACK_IP, local, f"the failing connection, {context}"))
+                raise
             done[index] += 1
 
     await asyncio.gather(*(worker(index) for index in range(WORKERS)))

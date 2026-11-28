@@ -137,6 +137,10 @@ Sequence numbers are relative to the first value seen in each direction, as Wire
 them; `*` marks a number no ISN was recorded for. **Paste the whole trace** — where it stops
 is usually the entire diagnosis.
 
+The soak keeps eight connections busy, so its last 400 packets may not include the one that
+failed. It also prints that connection's own last 200 packets, headed with its port, seed and
+exchange.
+
 Timeouts are deliberately raised as ordinary test failures rather than left to
 `pytest-timeout`, which kills the process and takes the trace with it.
 

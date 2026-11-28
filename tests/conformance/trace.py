@@ -18,6 +18,7 @@ from __future__ import annotations
 import struct
 import time
 from collections import deque
+from collections.abc import Iterable
 
 from usernet.errors import ProtocolParseError
 from usernet.net.icmp import parse_icmp
@@ -39,17 +40,25 @@ FLAG_LETTERS: tuple[tuple[Flag, str], ...] = (
 ICMP_TYPES = {0: "echo-reply", 3: "unreachable", 8: "echo-request", 11: "ttl-exceeded"}
 
 Flow = tuple[str, int, str, int]
+Endpoint = tuple[str, int]
 
 
 class PacketTrace:
     """A bounded record of everything that crossed the tun device."""
 
-    def __init__(self, limit: int = 400) -> None:
+    def __init__(self, limit: int = 400, per_connection: int = 200, connections: int = 64) -> None:
         self._lines: deque[str] = deque(maxlen=limit)
         self.packets: deque[tuple[bool, bytes]] = deque(maxlen=limit)
         """The raw packets behind the lines, so a test can assert on the wire
         rather than on our own idea of what we put there."""
         self._first: dict[Flow, int] = {}
+        # The last lines of the trace belong to whichever connections were
+        # busiest at the end, which need not be the one that failed. A soak
+        # keeps several going for minutes, and the failing one can be absent
+        # from the last 400 packets altogether, so each keeps its own tail.
+        self._by_connection: dict[frozenset[Endpoint], deque[str]] = {}
+        self._per_connection = per_connection
+        self._connections = connections
         self._started = time.monotonic()
         self.sent = 0
         self.received = 0
@@ -64,7 +73,32 @@ class PacketTrace:
         arrow = "->" if outbound else "<-"
         elapsed = time.monotonic() - self._started
         self.packets.append((outbound, bytes(packet)))
-        self._lines.append(f"{elapsed:8.4f} {arrow} {self._describe(packet)}")
+        line = f"{elapsed:8.4f} {arrow} {self._describe(packet)}"
+        self._lines.append(line)
+        connection = self._connection(packet)
+        if connection is not None:
+            self._remember(connection, line)
+
+    def _connection(self, packet: bytes) -> frozenset[Endpoint] | None:
+        """The TCP connection a packet belongs to, whichever way it went."""
+        try:
+            header, payload = parse_ipv4(packet)
+        except ProtocolParseError:
+            return None
+        if header.protocol != PROTO_TCP or len(payload) < 4:
+            return None
+        source_port, destination_port = struct.unpack_from("!HH", payload)
+        return frozenset({(header.source, source_port), (header.destination, destination_port)})
+
+    def _remember(self, connection: frozenset[Endpoint], line: str) -> None:
+        tail = self._by_connection.pop(connection, None)
+        if tail is None:
+            tail = deque(maxlen=self._per_connection)
+            if len(self._by_connection) >= self._connections:
+                del self._by_connection[next(iter(self._by_connection))]
+        tail.append(line)
+        # Reinserted, so the least recently active connection comes first.
+        self._by_connection[connection] = tail
 
     def _describe(self, packet: bytes) -> str:
         try:
@@ -136,6 +170,16 @@ class PacketTrace:
         return list(self._lines)
 
     def dump(self, title: str) -> str:
+        return self._report(title, self._lines)
+
+    def dump_connection(self, address: str, port: int, title: str) -> str:
+        """The last packets of the connection with an end at ``address:port``."""
+        for connection, tail in self._by_connection.items():
+            if (address, port) in connection:
+                return self._report(title, tail)
+        return f"\n--- packet trace: {title}: nothing recorded for {address}:{port} ---"
+
+    def _report(self, title: str, lines: Iterable[str]) -> str:
         header = (
             f"\n--- packet trace: {title} "
             f"({self.sent} sent, {self.received} received, "
@@ -143,4 +187,4 @@ class PacketTrace:
             "seq/ack are relative to the first packet seen in each direction; "
             "* marks an absolute value\n"
         )
-        return header + "\n".join(self._lines) + "\n--- end of trace ---"
+        return header + "\n".join(lines) + "\n--- end of trace ---"

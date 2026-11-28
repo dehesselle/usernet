@@ -166,3 +166,30 @@ def test_the_ring_is_bounded() -> None:
     assert len(trace.lines()) == 10
     assert len(trace.packets) == 10
     assert trace.sent == 100, "the counters must survive what the ring drops"
+
+
+def test_a_connection_keeps_its_own_tail() -> None:
+    """A soak runs eight connections for minutes. The one that failed may have
+    been quiet through the last few hundred packets, which then show only the
+    others; its own last packets are what explain it."""
+    trace = PacketTrace(limit=10)
+    handshake(trace)
+    for index in range(100):
+        trace.record(True, tcp_packet(source_port=49154, seq=index, flags=Flag.ACK))
+
+    report = trace.dump_connection(US, 49153, "the quiet one")
+    assert "the quiet one" in report
+    assert "[S  ]" in report and "[SA ]" in report
+    assert ":49154" not in report
+    assert ":49153" not in trace.dump("everything"), "the global ring has moved on"
+
+
+def test_the_connection_tails_are_bounded() -> None:
+    trace = PacketTrace(per_connection=5, connections=3)
+    for port in range(49153, 49163):
+        for index in range(10):
+            trace.record(True, tcp_packet(source_port=port, seq=index, flags=Flag.ACK))
+
+    assert "nothing recorded" in trace.dump_connection(US, 49153, "evicted")
+    report = trace.dump_connection(US, 49162, "kept")
+    assert report.count("\n") - 3 == 5, report
