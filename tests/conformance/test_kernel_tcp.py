@@ -166,6 +166,34 @@ async def test_window_scaling_follows_the_kernel(
     )
 
 
+async def test_sack_follows_the_kernel(driver: Driver, serve: Serve, trace: PacketTrace) -> None:
+    """Linux echoes SACK_PERM unless told not to. If our offer were malformed
+    nothing would fail: we would simply never send a block, and a kernel
+    sending to us would go back to recovering several losses by timeout. With
+    SACK off in the kernel, we must not send blocks either."""
+
+    async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        writer.close()
+
+    port = await within(5, "the listener", serve(handler))
+    stream = await within(10, "the handshake", driver.connect(HOST_IP, port))
+    stream.close()
+
+    ours = [s for s in tcp_segments(trace, outbound=True) if s.flags & Flag.SYN]
+    theirs = [
+        s for s in tcp_segments(trace, outbound=False) if s.flags & Flag.SYN and s.flags & Flag.ACK
+    ]
+    assert ours and ours[0].sack_permitted, "our SYN offered no SACK"
+    assert theirs, "the kernel never sent a SYN-ACK"
+    if not kernel_setting("tcp_sack"):
+        assert not theirs[0].sack_permitted, "the kernel offered SACK with SACK switched off"
+        assert not any(s.sack_blocks for s in tcp_segments(trace, outbound=True))
+        return
+    assert theirs[0].sack_permitted, (
+        "the kernel declined SACK, which it does only when the option in our SYN was malformed"
+    )
+
+
 async def test_a_closed_port_is_refused_rather_than_timing_out(
     driver: Driver, closed_port: int
 ) -> None:

@@ -16,6 +16,9 @@ whatever happened:
   window the peer offered;
 * we never acknowledge bytes the peer has not sent, and never shrink the
   window we offered;
+* SACK blocks go only on pure ACKs of a connection that negotiated them, and
+  report only bytes we hold: never one the peer did not send, one already
+  acknowledged, or one we have shed;
 * memory stays within the configured buffers;
 * nothing is outstanding without a timer that will recover it;
 * the timers stay within their configured bounds, and a connection gives up
@@ -47,6 +50,7 @@ from hypothesis.stateful import (
 from usernet.errors import ConnectionRefused, ConnectionReset, ConnectionTimeout, NetworkError
 from usernet.net.tcb import OUT_OF_WINDOW_ACK_INTERVAL_MS, State, Tcb, TcbConfig
 from usernet.net.tcp import (
+    MAX_SACK_BLOCKS,
     MAX_WINDOW,
     MAX_WINDOW_SCALE,
     SEQ_MASK,
@@ -147,6 +151,7 @@ class TcbAgainstAnything(RuleBasedStateMachine):
         tx_buffer=st.integers(1, 5000),
         max_ooo=st.integers(1, 64),
         scaling=st.booleans(),
+        sack=st.booleans(),
         rto=rto_bounds,
         max_retransmits=st.sampled_from([8, 8, 2]),
         # Mostly connected from the start: a run spent in SYN_SENT is a run
@@ -156,6 +161,7 @@ class TcbAgainstAnything(RuleBasedStateMachine):
         syn_ack_mss=peer_mss,
         syn_ack_window=windows,
         syn_ack_window_scale=peer_window_scale,
+        syn_ack_sack=st.booleans(),
     )
     def connect(
         self,
@@ -166,12 +172,14 @@ class TcbAgainstAnything(RuleBasedStateMachine):
         tx_buffer: int,
         max_ooo: int,
         scaling: bool,
+        sack: bool,
         rto: tuple[int, int, int],
         max_retransmits: int,
         handshake: bool,
         syn_ack_mss: int | None,
         syn_ack_window: int,
         syn_ack_window_scale: int | None,
+        syn_ack_sack: bool,
     ) -> None:
         self.now = 0
         self.isn = isn
@@ -188,6 +196,7 @@ class TcbAgainstAnything(RuleBasedStateMachine):
                 tx_buffer=tx_buffer,
                 max_ooo_segments=max_ooo,
                 window_scaling=scaling,
+                sack=sack,
                 rto_min_ms=rto[0],
                 rto_initial_ms=rto[1],
                 rto_max_ms=rto[2],
@@ -228,7 +237,7 @@ class TcbAgainstAnything(RuleBasedStateMachine):
         self.tcb.connect(self.now)
         self.settle()
         if handshake:
-            self.peer_accepts(syn_ack_mss, syn_ack_window, syn_ack_window_scale)
+            self.peer_accepts(syn_ack_mss, syn_ack_window, syn_ack_window_scale, syn_ack_sack)
             self.deliver(0, duplicate=False)
 
     # --- the peer ------------------------------------------------------
@@ -239,6 +248,9 @@ class TcbAgainstAnything(RuleBasedStateMachine):
 
     def our_offset(self, seq: int) -> int:
         return seq_diff(seq, seq_add(self.isn, 1))
+
+    def peer_offset(self, seq: int) -> int:
+        return seq_diff(seq, self.peer_seq(0))
 
     def peer_seq(self, offset: int) -> int:
         return seq_add(self.peer_isn, 1 + offset)
@@ -260,8 +272,10 @@ class TcbAgainstAnything(RuleBasedStateMachine):
         )
 
     @precondition(lambda self: not self.syn_ack_sent)
-    @rule(mss=peer_mss, window=windows, window_scale=peer_window_scale)
-    def peer_accepts(self, mss: int | None, window: int, window_scale: int | None) -> None:
+    @rule(mss=peer_mss, window=windows, window_scale=peer_window_scale, sack=st.booleans())
+    def peer_accepts(
+        self, mss: int | None, window: int, window_scale: int | None, sack: bool
+    ) -> None:
         """The SYN-ACK goes into the network like anything else, so it can be
         duplicated -- the case the challenge ACK exists for -- or lost."""
         self.syn_ack_sent = True
@@ -277,6 +291,7 @@ class TcbAgainstAnything(RuleBasedStateMachine):
                 payload=b"",
                 mss=mss,
                 window_scale=window_scale,
+                sack_permitted=sack,
             )
         )
 
@@ -361,6 +376,36 @@ class TcbAgainstAnything(RuleBasedStateMachine):
             )
             # Anything covering the first new byte waits, so a gap is certain.
             self.transmit(segment, at_once=first > base)
+
+    @precondition(lambda self: self.connected and self.peer_fin is None)
+    @rule(
+        sizes=st.lists(st.integers(1, 1500), min_size=3, max_size=10),
+        window=windows,
+        data=st.data(),
+    )
+    def peer_reorders(self, sizes: list[int], window: int, data: st.DataObject) -> None:
+        """Consecutive segments, the first held back in the network and the
+        rest arriving in any order: the reordering a real path does.
+
+        Overlapping bursts almost never end exactly where another piece
+        starts, so without this held data never touched, and SACK ranges that
+        failed to join went unnoticed through 2000 nightly examples.
+        """
+        segments = []
+        for size in sizes:
+            segments.append(
+                self.peer_segment(
+                    offset=self.peer_sent,
+                    flags=Flag.PSH,
+                    payload=peer_bytes(self.peer_sent, size),
+                    window=window,
+                )
+            )
+            self.peer_sent += size
+        self.network.append(segments[0])
+        for segment in data.draw(st.permutations(segments[1:]), label="arrival order"):
+            self.receive(segment)
+            self.settle()
 
     @precondition(lambda self: self.connected and self.peer_fin is None)
     @rule(window=windows, at_once=st.booleans())
@@ -609,8 +654,10 @@ class TcbAgainstAnything(RuleBasedStateMachine):
             assert not segment.payload
             assert not segment.has(Flag.ACK)
             assert segment.mss == tcb.config.mss
+            assert segment.sack_permitted == tcb.config.sack
             return
         if segment.has(Flag.RST):
+            assert not segment.sack_blocks, "SACK blocks on a RST"
             return
 
         start = self.our_offset(segment.seq)
@@ -649,6 +696,28 @@ class TcbAgainstAnything(RuleBasedStateMachine):
                 f"the window's right edge moved left from {self.our_edge} to {edge}"
             )
         self.our_edge = edge if self.our_edge is None else max(edge, self.our_edge)
+
+        if segment.sack_blocks:
+            self.check_sack_blocks(segment, ack)
+
+    def check_sack_blocks(self, segment: TcpSegment, ack: int) -> None:
+        """RFC 2018: only once negotiated, at most four, each above the
+        cumulative ACK and inside what the peer sent, and no two touching --
+        two blocks that touch are one block reported twice."""
+        assert self.tcb.sack_enabled, "SACK blocks without SACK_PERM on both SYNs"
+        assert not segment.payload, "SACK blocks on a data segment"
+        assert len(segment.sack_blocks) <= MAX_SACK_BLOCKS
+        spans = []
+        for left, right in segment.sack_blocks:
+            start = seq_diff(left, self.peer_seq(0))
+            end = seq_diff(right, self.peer_seq(0))
+            assert ack < start < end <= self.peer_sent, (
+                f"reported [{start}, {end}) with the ACK at {ack}; "
+                f"the peer sent up to {self.peer_sent}"
+            )
+            spans.append((start, end))
+        for (_, end), (start, _) in pairwise(sorted(spans)):
+            assert end < start, f"reported overlapping or touching blocks {sorted(spans)}"
 
     def check_event(self, name: str, detail: object) -> None:
         tcb = self.tcb
@@ -725,6 +794,27 @@ class TcbAgainstAnything(RuleBasedStateMachine):
         assert len(tcb.recv_buffer) + tcb._ooo_bytes <= config.rx_buffer
         assert len(tcb._ooo) <= config.max_ooo_segments
         assert tcb._ooo_bytes == sum(len(payload) for _, payload in tcb._ooo)
+
+    @invariant()
+    def sack_ranges_are_what_is_held(self) -> None:
+        """The ranges blocks are taken from are exactly the reassembly queue's
+        union, so a block can never report a byte that is not held."""
+        tcb = self.tcb
+        if not tcb.sack_enabled:
+            assert not tcb._sack_ranges and not tcb._sack_recent
+            return
+        union: list[tuple[int, int]] = []
+        for seq, payload in tcb._ooo:
+            start, end = self.peer_offset(seq), self.peer_offset(seq) + len(payload)
+            if union and start <= union[-1][1]:
+                union[-1] = (union[-1][0], max(union[-1][1], end))
+            else:
+                union.append((start, end))
+        ranges = [
+            (self.peer_offset(left), self.peer_offset(right)) for left, right in tcb._sack_ranges
+        ]
+        assert ranges == union, f"SACK ranges {ranges}, but the queue holds {union}"
+        assert len(tcb._sack_recent) <= MAX_SACK_BLOCKS
 
     @invariant()
     def buffers_hold_the_right_bytes(self) -> None:

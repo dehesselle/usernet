@@ -53,7 +53,7 @@ all of them, one job each:
 | `reorder` | 20 ms, 25 % sent early | Reassembly, and reordering costing a duplicate ACK rather than a resend. |
 | `duplicate` | 20 ms, 5 % duplicated | Duplicates trimmed and never delivered twice. |
 | `corrupt` | 20 ms, 1 % with a flipped bit | The receive checksum, both ours and the kernel's. |
-| `bottleneck` | 20 ms at 10 Mbit/s, 64-packet queue on our side | Loss from queue overflow, driven by our own sending rate. |
+| `bottleneck` | 20 ms at 10 Mbit/s, 64-packet queue each way | Loss from queue overflow, driven by each sender's rate: our cwnd, and the kernel's recovery from our SACK blocks. |
 | `long-fat` | 100 ms, 0.5 % loss | A large window in flight: scaling, cwnd growth, recovery with a long RTT. |
 
 `impair.sh <delay> [loss]` still sets an arbitrary delay and loss, as `bench/run.py` does.
@@ -64,11 +64,12 @@ the code most likely to be wrong, is never exercised at all. The run looks impai
 tests half of what it appears to. `impair.sh` redirects ingress through an `ifb` device so
 both directions are degraded; that is what surfaced the two window bugs.
 
-Under `bottleneck`, only our side sits behind the short queue; the kernel's side gets the delay
-and rate with a deep queue. A full queue on the kernel's side tested Linux rather than us: the
-kernel's own send failed, which makes a failed SYN-ACK retransmission drop the half-open
-connection, and with the drop moved downstream a download crawled through Linux's RTO backoff
-instead, since we offer neither SACK nor timestamps. `impair.sh` explains both.
+Under `bottleneck`, the kernel's short queue must sit downstream of it, never in its own
+transmit queue. There the kernel's send fails when the queue is full, and a failed SYN-ACK
+retransmission makes Linux drop the half-open connection silently, so our next segment draws a
+RST. `impair.sh` delays the kernel's packets on an `ifb` first and queues them for the rate
+limit only on their way back out, where a drop no longer reaches the sender; it explains why
+the obvious arrangements fail.
 
 `USERNET_TUN_NETEM=1` disables the packet-count assertions, which are meaningless once loss is
 deliberate. Everything else still has to hold — byte-exactness above all. **Both kinds of run
@@ -77,20 +78,21 @@ errors, and they fail in completely different ways.
 
 ### What the kernel offers
 
-The kernel normally offers window scaling and an MSS that fills the link. Two settings make
-it offer less, and the suite follows whatever it offers:
+The kernel normally offers window scaling, SACK and an MSS that fills the link. Three
+settings make it offer less, and the suite follows whatever it offers:
 
 ```sh
 sudo sysctl -w net.ipv4.tcp_window_scaling=0
+sudo sysctl -w net.ipv4.tcp_sack=0
 sudo ip route change 10.99.0.0/24 dev usernet0 proto kernel scope link src 10.99.0.1 advmss 536
 uv run pytest tests/conformance -v
 ```
 
-Both are global, so undo them afterwards: set `tcp_window_scaling` back to 1, and rerun
-`setup.sh`, which recreates the route. CI runs this as the `kernel-variants` job.
+All are global, so undo them afterwards: set `tcp_window_scaling` and `tcp_sack` back to 1, and
+rerun `setup.sh`, which recreates the route. CI runs this as the `kernel-variants` job.
 
-Timestamps and SACK need no variant. Linux offers them in a SYN-ACK only when the SYN did,
-and ours offers neither.
+Timestamps need no variant. Linux offers them in a SYN-ACK only when the SYN did, and ours
+does not.
 
 ### A narrow hop
 

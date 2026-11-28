@@ -81,6 +81,10 @@ class TcpPeer:
     window: int = 65535
     window_scale: int | None = 0
     """Shift offered in the SYN-ACK; ``None`` refuses scaling entirely."""
+    sack_permitted: bool = True
+    """Echo ``SACK_PERM`` when the client offers it, so its SACK blocks go
+    on the wire. They are then ignored, which RFC 2018 allows a sender, and
+    this one never retransmits anyway."""
 
     connections: dict[tuple[str, int], Connection] = field(default_factory=dict)
     resets: int = 0
@@ -119,7 +123,10 @@ class TcpPeer:
             self.connections[key] = connection
             out.append(
                 self._segment(
-                    connection, Flag.SYN | Flag.ACK, mss=min(self.mss, segment.mss or self.mss)
+                    connection,
+                    Flag.SYN | Flag.ACK,
+                    mss=min(self.mss, segment.mss or self.mss),
+                    sack_permitted=self.sack_permitted and segment.sack_permitted,
                 )
             )
             connection.snd_nxt = seq_add(connection.snd_nxt, 1)
@@ -197,6 +204,7 @@ class TcpPeer:
         *,
         payload: bytes = b"",
         mss: int | None = None,
+        sack_permitted: bool = False,
     ) -> bytes:
         segment = build_tcp(
             source_ip=self.ip,
@@ -210,6 +218,7 @@ class TcpPeer:
             payload=payload,
             mss=mss,
             window_scale=self.window_scale if mss is not None else None,
+            sack_permitted=sack_permitted,
         )
         return build_ipv4(
             source=self.ip,

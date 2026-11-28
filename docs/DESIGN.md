@@ -74,9 +74,13 @@ Left out on purpose, with the reasons in the linked docstrings:
   connections. The server side used by tests lives in
   [testing/peer.py](../src/usernet/testing/peer.py). See
   [net/tcb.py](../src/usernet/net/tcb.py).
-- **SACK and timestamps.** Both options are parsed for their length and
-  skipped, and neither is advertised. The gateway's peers do not offer
-  `SACK_PERM`, so it would never be negotiated. See
+- **The sending half of SACK, and timestamps.** We report SACK blocks as a
+  receiver, which is all a peer sending to us needs to resend only what is
+  missing. Our own recovery stays NewReno: the peer's blocks are parsed and
+  ignored, since a SACK scoreboard is a second loss-recovery machine for a gain
+  nobody has measured. Timestamps are parsed for their length and skipped.
+  Measured on their own, they did not reduce the peer's timeouts or raise its
+  throughput, and with SACK they added little. See
   [net/tcb.py](../src/usernet/net/tcb.py).
 - **Nagle.** The consumers are interactive SSH and request/response HTTP, and
   the driver already batches application writes.

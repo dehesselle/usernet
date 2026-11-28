@@ -21,8 +21,10 @@ from hypothesis import strategies as st
 from tests.unit.test_stack_fuzz import tcp_option
 from usernet.errors import ProtocolParseError
 from usernet.net.tcp import (
+    MAX_SACK_BLOCKS,
     MAX_WINDOW_SCALE,
     SEQ_MASK,
+    SackBlocks,
     build_tcp,
     parse_tcp,
     verify_tcp_checksum,
@@ -99,6 +101,10 @@ def test_an_option_cut_off_by_the_header_is_ignored(options: bytes) -> None:
     payload=st.binary(max_size=200),
     mss=st.one_of(st.none(), st.integers(0, 0xFFFF)),
     window_scale=st.one_of(st.none(), st.integers(0, MAX_WINDOW_SCALE)),
+    sack_permitted=st.booleans(),
+    sack_blocks=st.lists(
+        st.tuples(st.integers(0, SEQ_MASK), st.integers(0, SEQ_MASK)), max_size=MAX_SACK_BLOCKS
+    ).map(tuple),
 )
 def test_a_built_segment_parses_back_to_its_fields(
     source_port: int,
@@ -110,7 +116,13 @@ def test_a_built_segment_parses_back_to_its_fields(
     payload: bytes,
     mss: int | None,
     window_scale: int | None,
+    sack_permitted: bool,
+    sack_blocks: SackBlocks,
 ) -> None:
+    # MSS, SACK_PERM, window scale and four blocks would overflow the 40
+    # bytes of option space; only a SYN carries the first three, and a SYN
+    # never carries blocks.
+    assume(not (sack_blocks and (mss is not None or window_scale is not None or sack_permitted)))
     built = build_tcp(
         source_ip=LOCAL_IP,
         destination_ip=REMOTE_IP,
@@ -123,6 +135,8 @@ def test_a_built_segment_parses_back_to_its_fields(
         payload=payload,
         mss=mss,
         window_scale=window_scale,
+        sack_permitted=sack_permitted,
+        sack_blocks=sack_blocks,
     )
     segment = parse_tcp(built)
 
@@ -130,7 +144,70 @@ def test_a_built_segment_parses_back_to_its_fields(
     assert (segment.seq, segment.ack, segment.flags) == (seq, ack, flags)
     assert (segment.window, segment.payload) == (window, payload)
     assert (segment.mss, segment.window_scale) == (mss, window_scale)
+    assert (segment.sack_permitted, segment.sack_blocks) == (sack_permitted, sack_blocks)
     assert verify_tcp_checksum(LOCAL_IP, REMOTE_IP, built)
+
+
+def test_more_sack_blocks_than_fit_are_refused() -> None:
+    """Five blocks need 42 bytes of option space, and there are 40. Sent
+    anyway, the data offset would wrap and the header would lie."""
+    with pytest.raises(ValueError, match="SACK blocks"):
+        build_tcp(
+            source_ip=LOCAL_IP,
+            destination_ip=REMOTE_IP,
+            source_port=1,
+            destination_port=2,
+            seq=0,
+            ack=0,
+            flags=0x10,
+            window=0,
+            sack_blocks=((0, 1),) * (MAX_SACK_BLOCKS + 1),
+        )
+
+
+def test_options_past_forty_bytes_are_refused() -> None:
+    """Each fits on its own, but a SYN's options and four blocks together do
+    not: the data offset is four bits, and past 60 bytes of header it wraps."""
+    with pytest.raises(ValueError, match="TCP options"):
+        build_tcp(
+            source_ip=LOCAL_IP,
+            destination_ip=REMOTE_IP,
+            source_port=1,
+            destination_port=2,
+            seq=0,
+            ack=0,
+            flags=0x10,
+            window=0,
+            mss=1460,
+            window_scale=7,
+            sack_permitted=True,
+            sack_blocks=((0, 1),) * MAX_SACK_BLOCKS,
+        )
+
+
+@pytest.mark.parametrize("length", [2, 9, 11, 17])
+def test_a_sack_option_of_the_wrong_length_is_skipped(length: int) -> None:
+    """A SACK option holds whole 8-byte blocks. Any other length is skipped
+    rather than half-read, and the options after it are still found."""
+    built = bytearray(
+        build_tcp(
+            source_ip=LOCAL_IP,
+            destination_ip=REMOTE_IP,
+            source_port=1,
+            destination_port=2,
+            seq=0,
+            ack=0,
+            flags=0x10,
+            window=0,
+        )
+    )
+    option = bytes([5, length]) + bytes(length - 2)
+    option += bytes([2, 4, 0x05, 0x00])  # an MSS after it, which must still be read
+    option += bytes(-len(option) % 4)
+    built[12] = (20 + len(option)) // 4 << 4
+    segment = parse_tcp(bytes(built[:20]) + option)
+    assert segment.sack_blocks == ()
+    assert segment.mss == 0x0500
 
 
 @given(payload=st.binary(max_size=200), bit=st.integers(min_value=0))

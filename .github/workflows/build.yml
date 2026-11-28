@@ -141,12 +141,14 @@ jobs:
           sudo sh tests/conformance/impair.sh "$LINK"
           echo "USERNET_TUN_NETEM=1" >> "$GITHUB_ENV"
 
-      # Window scaling off, and a route that makes the kernel offer a small
-      # MSS. The runner is thrown away afterwards, so global settings are fine.
+      # Window scaling and SACK off, and a route that makes the kernel offer a
+      # small MSS. The runner is thrown away afterwards, so global settings
+      # are fine.
       - name: Change what the kernel offers
         if: matrix.link == 'kernel-variants'
         run: |
           sudo sysctl -w net.ipv4.tcp_window_scaling=0
+          sudo sysctl -w net.ipv4.tcp_sack=0
           sudo ip route change 10.99.0.0/24 dev usernet0 proto kernel scope link \
             src 10.99.0.1 advmss 536
 

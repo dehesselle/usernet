@@ -78,6 +78,16 @@ OPT_TIMESTAMP = 8
 
 DEFAULT_MSS = 536  # RFC 1122 floor, used when the peer offers no MSS option
 
+# RFC 2018 3: each SACK block is two sequence numbers, and without timestamps
+# four fit the 40 bytes of option space, behind the two NOPs that align them.
+MAX_SACK_BLOCKS = 4
+MAX_OPTIONS_LEN = 40
+_SACK_EDGE = struct.Struct("!II")
+
+SackBlocks = tuple[tuple[int, int], ...]
+"""``(left, right)`` pairs: the first sequence number held, and the one after
+the last, as in the option itself."""
+
 
 # --- sequence arithmetic ---------------------------------------------------
 
@@ -116,10 +126,11 @@ class TcpSegment:
     """A TCP segment as fields: what :func:`parse_tcp` returns, and what a
     TCB emits for the stack to encode.
 
-    Options are reduced to the few we act on. Anything else -- timestamps,
-    SACK blocks -- is parsed for length and skipped, so an unexpected option
-    can never desynchronise the option walk. Of these, only ``mss`` and
-    ``window_scale`` are ever sent.
+    Options are reduced to the few we act on. Anything else -- timestamps
+    above all -- is parsed for length and skipped, so an unexpected option
+    can never desynchronise the option walk. ``sack_blocks`` is what a
+    receiver reports; this stack only ever sends them, and parses them so
+    that tests and traces can read what it said.
     """
 
     source_port: int
@@ -132,6 +143,7 @@ class TcpSegment:
     mss: int | None = None
     window_scale: int | None = None
     sack_permitted: bool = False
+    sack_blocks: SackBlocks = ()
 
     @property
     def segment_length(self) -> int:
@@ -182,7 +194,9 @@ def parse_tcp(data: bytes | memoryview) -> TcpSegment:
     if data_offset > len(view):
         raise ProtocolParseError(f"TCP data offset {data_offset} exceeds the segment")
 
-    mss, window_scale, sack_permitted = _parse_options(view[MIN_HEADER_LEN:data_offset])
+    mss, window_scale, sack_permitted, sack_blocks = _parse_options(
+        view[MIN_HEADER_LEN:data_offset]
+    )
 
     return TcpSegment(
         source_port=source_port,
@@ -195,13 +209,15 @@ def parse_tcp(data: bytes | memoryview) -> TcpSegment:
         mss=mss,
         window_scale=window_scale,
         sack_permitted=sack_permitted,
+        sack_blocks=sack_blocks,
     )
 
 
-def _parse_options(view: memoryview) -> tuple[int | None, int | None, bool]:
+def _parse_options(view: memoryview) -> tuple[int | None, int | None, bool, SackBlocks]:
     mss: int | None = None
     window_scale: int | None = None
     sack_permitted = False
+    sack_blocks: SackBlocks = ()
 
     index = 0
     end = len(view)
@@ -227,10 +243,14 @@ def _parse_options(view: memoryview) -> tuple[int | None, int | None, bool]:
             window_scale = min(view[index + 2], MAX_WINDOW_SCALE)
         elif kind == OPT_SACK_PERMITTED and length == 2:
             sack_permitted = True
+        elif kind == OPT_SACK and length > 2 and (length - 2) % 8 == 0:
+            sack_blocks = tuple(
+                _SACK_EDGE.unpack_from(view, start) for start in range(index + 2, index + length, 8)
+            )
 
         index += length
 
-    return mss, window_scale, sack_permitted
+    return mss, window_scale, sack_permitted, sack_blocks
 
 
 def build_tcp(
@@ -246,13 +266,16 @@ def build_tcp(
     payload: bytes = b"",
     mss: int | None = None,
     window_scale: int | None = None,
+    sack_permitted: bool = False,
+    sack_blocks: SackBlocks = (),
 ) -> bytes:
     """Build a TCP segment, including its pseudo-header checksum.
 
-    ``mss`` and ``window_scale`` are only meaningful on a SYN; both are
-    negotiated once and never restated.
+    ``mss``, ``window_scale`` and ``sack_permitted`` are only meaningful on a
+    SYN; all three are negotiated once and never restated. ``sack_blocks``
+    holds at most :data:`MAX_SACK_BLOCKS`.
     """
-    options = _options(mss, window_scale)
+    options = _options(mss, window_scale, sack_permitted, sack_blocks)
     segment = bytearray(MIN_HEADER_LEN + len(options) + len(payload))
     _pack_into(
         segment,
@@ -284,6 +307,8 @@ def build_tcp_ipv4(
     payload: bytes = b"",
     mss: int | None = None,
     window_scale: int | None = None,
+    sack_permitted: bool = False,
+    sack_blocks: SackBlocks = (),
     identification: int = 0,
 ) -> bytes:
     """A TCP segment in its IPv4 packet: :func:`build_tcp` inside
@@ -293,7 +318,7 @@ def build_tcp_ipv4(
     once rather than once per layer. This is the send path for every segment
     the stack emits, so those copies were much of its cost.
     """
-    options = _options(mss, window_scale)
+    options = _options(mss, window_scale, sack_permitted, sack_blocks)
     source = ipv4.packed_address(source_ip)
     destination = ipv4.packed_address(destination_ip)
     packet = bytearray(ipv4.MIN_HEADER_LEN + MIN_HEADER_LEN + len(options) + len(payload))
@@ -321,17 +346,32 @@ def build_tcp_ipv4(
     return bytes(packet)
 
 
-def _options(mss: int | None, window_scale: int | None) -> bytes:
+def _options(
+    mss: int | None, window_scale: int | None, sack_permitted: bool, sack_blocks: SackBlocks
+) -> bytes:
+    # Laid out as Linux lays them out without timestamps: MSS, then NOP NOP
+    # SACK_PERM, then NOP WS, each option ending on a 4-byte boundary, which
+    # is what middleboxes have seen most and therefore mangle least.
     options = b""
     if mss is not None:
         options += struct.pack("!BBH", OPT_MSS, 4, mss)
+    if sack_permitted:
+        options += struct.pack("!BBBB", OPT_NOP, OPT_NOP, OPT_SACK_PERMITTED, 2)
     if window_scale is not None:
-        # Led by a NOP so the pair lands on a 4-byte boundary, which is what
-        # every real stack emits and therefore what middleboxes expect.
         options += struct.pack("!BBBB", OPT_NOP, OPT_WINDOW_SCALE, 3, window_scale)
+    if sack_blocks:
+        if len(sack_blocks) > MAX_SACK_BLOCKS:
+            raise ValueError(f"{len(sack_blocks)} SACK blocks; at most {MAX_SACK_BLOCKS} fit")
+        options += struct.pack("!BBBB", OPT_NOP, OPT_NOP, OPT_SACK, 2 + 8 * len(sack_blocks))
+        for left, right in sack_blocks:
+            options += _SACK_EDGE.pack(left & SEQ_MASK, right & SEQ_MASK)
     # Options must be padded to a 4-byte boundary with NOPs/EOL.
     if len(options) % 4:
         options += b"\x00" * (4 - len(options) % 4)
+    if len(options) > MAX_OPTIONS_LEN:
+        # The data offset is four bits of 32-bit words: past 40 bytes it
+        # wraps, and the header would say something other than what follows.
+        raise ValueError(f"{len(options)} bytes of TCP options; at most {MAX_OPTIONS_LEN} fit")
     return options
 
 

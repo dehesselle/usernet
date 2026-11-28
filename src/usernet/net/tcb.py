@@ -7,22 +7,47 @@
 Covers active open; in-order and out-of-order data with reassembly; cumulative
 ACK; RFC 6298 retransmission with Jacobson/Karels smoothing and Karn's
 ambiguity rule; RFC 5681 slow start and congestion avoidance with RFC 6582
-NewReno fast retransmit and fast recovery; RFC 7323 window scaling; zero-window
-persist probing; delayed ACK; and a full close in both directions.
+NewReno fast retransmit and fast recovery; RFC 7323 window scaling; RFC 2018
+selective acknowledgement as a receiver; zero-window persist probing; delayed
+ACK; and a full close in both directions.
+
+SACK is the receiving half of RFC 2018. When the peer's SYN-ACK echoes our
+``SACK_PERM``, each pure ACK sent while data is held out of order reports up
+to four blocks of it, the one holding the latest arrival first (RFC 2018 4).
+A peer sending to us then resends only what is missing. Without the blocks, a
+Linux sender that loses several segments in one window mostly recovers by
+timeout, resends the whole flight, and backs its RTO off further each time.
+Measured between two kernels behind the nightly soak's bottleneck (20 ms,
+10 Mbit/s, 64-packet queues, 600 s, four paired runs per variant), a
+receiver offering SACK cut the sender's timeouts ninefold and completed 11%
+more exchanges; offering timestamps alone left both where they were.
+
+Blocks go on pure ACKs only, so a data segment keeps its whole MSS for
+payload -- RFC 6691 counts options against it. An ACK owed while blocks are
+pending is therefore not taken over by a data segment, but still goes out on
+its own after it, so the peer hears of every arrival. D-SACK (RFC 2883) is
+optional and not sent: it lets a sender undo a spurious retransmission, which
+Linux can also detect with F-RTO.
+
+Blocks are kept as ranges beside the reassembly queue rather than computed
+from it per ACK. A whole window can be held behind one hole, and walking it
+for every arriving segment is quadratic in the window. Shedding held data is
+the one case that rebuilds them: it may renege on data already reported,
+which RFC 2018 8 allows and a sender survives by timeout, and it takes
+overlapping resends to happen at all.
 
 Deliberately absent, and unlikely to arrive:
 
-* SACK and timestamps -- both are parsed for length and skipped (see
-  ``tcp.py``), so an unexpected option can never desynchronise the option walk,
-  but neither is advertised.
-
-  SACK was left out on the assumption that it only pays off on links losing
-  several segments per window; the deciding evidence turned out to come from
-  the other end. The production gateway's peers offer no ``SACK_PERM`` at all,
-  so the option would never be negotiated on the path that matters however
-  well it were implemented. Under 2% loss both ways against a Linux kernel,
-  NewReno recovers a 2 MiB transfer in ~15 s, and the measured limit on a real
-  tunnel is the receive window rather than loss recovery. SACK stays out.
+* The sending half of SACK, and timestamps. The peer's SACK blocks are
+  parsed and ignored, and timestamps are parsed for length and skipped (see
+  ``tcp.py``), so an unexpected option can never desynchronise the option
+  walk. The measured gain is in what the peer sends us, where the receiving
+  half is all a sender needs; our own recovery stays NewReno, and a SACK
+  scoreboard (RFC 6675) is a second loss-recovery machine to get right for a
+  gain nobody has measured. Timestamps alone removed the long RTO backoffs in
+  the measurement above but neither the timeouts nor the lost throughput, and
+  with SACK they changed little; they would cost 12 bytes in every segment
+  and PAWS besides.
 * ``LISTEN`` and ``SYN_RECEIVED``. Nothing here ever accepts a connection, so
   the shipping code never grows that attack surface. A passive-open TCB exists
   in the test tree only, to give the harness a peer.
@@ -35,16 +60,18 @@ segments to send and events to report.
 
 from __future__ import annotations
 
-from bisect import insort
+from bisect import bisect_left, bisect_right, insort
 from dataclasses import dataclass, field
 from enum import Enum, auto
 
 from usernet.errors import ConnectionRefused, ConnectionReset, ConnectionTimeout, NetworkError
 from usernet.net.tcp import (
     DEFAULT_MSS,
+    MAX_SACK_BLOCKS,
     MAX_WINDOW,
     MAX_WINDOW_SCALE,
     Flag,
+    SackBlocks,
     TcpSegment,
     seq_add,
     seq_diff,
@@ -123,6 +150,12 @@ class TcbConfig:
     initial_cwnd_segments: int = 10  # IW10, RFC 6928
     window_scaling: bool = True
 
+    # Offer SACK_PERM. A seam for tests and A/B benchmarks rather than a
+    # setting: no peer is known to be better off without it, and a peer that
+    # cannot use it simply does not echo it. Off, a connection runs without
+    # SACK whatever the peer offers.
+    sack: bool = True
+
     # Memory is already bounded in *bytes*: _trim clips every segment to the
     # window we advertised, and recv_window subtracts what is held out of
     # order. This cap exists only so that a peer sending one byte per segment
@@ -195,6 +228,10 @@ class Tcb:
     rcv_wscale: int = 0
     offered_wscale: int = 0
 
+    sack_enabled: bool = False
+    """Whether we report SACK blocks: we offered ``SACK_PERM`` and the peer's
+    SYN-ACK echoed it (RFC 2018 2)."""
+
     # Congestion control (RFC 5681 / 6582)
     cwnd: int = 0
     ssthresh: int = INFINITE_SSTHRESH
@@ -251,6 +288,12 @@ class Tcb:
     _ooo: list[tuple[int, bytes]] = field(default_factory=list)
     """Segments received ahead of ``rcv_nxt``, sorted by distance from it."""
     _ooo_bytes: int = 0
+    _sack_ranges: list[tuple[int, int]] = field(default_factory=list)
+    """The held bytes as disjoint, non-adjacent ``(left, right)`` ranges,
+    sorted like ``_ooo``: its union, kept only while ``sack_enabled``."""
+    _sack_recent: list[int] = field(default_factory=list)
+    """Where the latest held arrivals start, newest first, at most
+    MAX_SACK_BLOCKS of them: which ranges lead the next SACK option."""
     ooo_dropped: int = 0
     """In-window segments refused because the reassembly queue was full.
 
@@ -478,6 +521,7 @@ class Tcb:
         if segment.window_scale is not None and self.config.window_scaling:
             self.snd_wscale = segment.window_scale
             self.rcv_wscale = self.offered_wscale
+        self.sack_enabled = self.config.sack and segment.sack_permitted
 
         if segment.has(Flag.ACK):
             self._ack_through(segment.ack, now)
@@ -771,7 +815,8 @@ class Tcb:
             if held_seq != seq:
                 continue
             if len(held) >= len(payload):
-                return  # already have it
+                self._sack_note(seq)  # already have it, but it triggers this ACK
+                return
             # A longer resend of the same segment replaces the shorter copy,
             # rather than being appended and double-counted against the window.
             # Still charged for: repeatedly upgrading short segments to long
@@ -782,6 +827,7 @@ class Tcb:
                 return
             self._ooo_bytes += growth
             self._ooo[index] = (seq, payload)
+            self._sack_hold(seq, len(payload))
             return
         if not self._has_room_for(len(payload)):
             self.ooo_dropped += 1
@@ -799,6 +845,7 @@ class Tcb:
         # amount as it advances, so the ordering stays valid.
         insort(self._ooo, (seq, payload), key=lambda item: seq_diff(item[0], self.rcv_nxt))
         self._ooo_bytes += len(payload)
+        self._sack_hold(seq, len(payload))
 
     def _drain_ooo(self) -> None:
         """Deliver whatever the newly arrived data made contiguous."""
@@ -815,6 +862,13 @@ class Tcb:
                 if skip < len(payload):
                     self._accept(payload[skip:])
                 break
+        # A range starting at or below rcv_nxt was contiguous with it, so the
+        # loop above delivered all of it.
+        ranges = self._sack_ranges
+        delivered = 0
+        while delivered < len(ranges) and seq_leq(ranges[delivered][0], self.rcv_nxt):
+            delivered += 1
+        del ranges[:delivered]
 
     def _shed_ooo(self) -> None:
         """Drop held segments, furthest first, until the memory bound holds.
@@ -826,10 +880,76 @@ class Tcb:
         the peer will resend anyway, so shedding it costs a retransmission and
         nothing else, and it takes overlapping resends to need it at all.
         """
+        shed = False
         while self._ooo and not self._has_room_for(0):
             _, payload = self._ooo.pop()
             self._ooo_bytes -= len(payload)
             self.ooo_dropped += 1
+            shed = True
+        if shed and self.sack_enabled:
+            # Reneging, if any of it was reported; see the module docstring.
+            self._sack_ranges.clear()
+            for seq, payload in self._ooo:
+                self._sack_merge(seq, seq_add(seq, len(payload)))
+
+    # --- SACK (RFC 2018) ---------------------------------------------------
+
+    def _sack_hold(self, seq: int, length: int) -> None:
+        """Record a newly held segment in the ranges, and as the latest."""
+        if not self.sack_enabled:
+            return
+        self._sack_merge(seq, seq_add(seq, length))
+        self._sack_note(seq)
+
+    def _sack_merge(self, left: int, right: int) -> None:
+        """Add ``[left, right)`` to the ranges, joining any it overlaps or
+        touches, so that each range is a block as RFC 2018 defines one."""
+        ranges = self._sack_ranges
+        base = self.rcv_nxt
+        # The first range not wholly to the left: the ranges are disjoint, so
+        # their right edges are sorted too.
+        first = bisect_left(ranges, seq_diff(left, base), key=lambda r: seq_diff(r[1], base))
+        last = first
+        while last < len(ranges) and seq_leq(ranges[last][0], right):
+            if seq_lt(ranges[last][0], left):
+                left = ranges[last][0]
+            if seq_gt(ranges[last][1], right):
+                right = ranges[last][1]
+            last += 1
+        ranges[first:last] = [(left, right)]
+
+    def _sack_note(self, seq: int) -> None:
+        if not self.sack_enabled:
+            return
+        recent = self._sack_recent
+        if seq in recent:
+            recent.remove(seq)
+        recent.insert(0, seq)
+        del recent[MAX_SACK_BLOCKS:]
+
+    def _sack_blocks(self) -> SackBlocks:
+        """The blocks for the next ACK, per RFC 2018 4.
+
+        First the range holding the latest arrival, then those holding the
+        arrivals before it -- so a block lost with one ACK is repeated in the
+        next ones -- then the lowest of the rest, which border the holes the
+        sender most needs to fill.
+        """
+        ranges = self._sack_ranges
+        base = self.rcv_nxt
+        blocks: list[tuple[int, int]] = []
+        for seq in self._sack_recent:
+            index = bisect_right(ranges, seq_diff(seq, base), key=lambda r: seq_diff(r[0], base))
+            # Below rcv_nxt the arrival has been delivered, and after a shed
+            # it may be held no longer; either way no range holds it.
+            if index and seq_lt(seq, ranges[index - 1][1]) and ranges[index - 1] not in blocks:
+                blocks.append(ranges[index - 1])
+        for block in ranges:
+            if len(blocks) >= MAX_SACK_BLOCKS:
+                break
+            if block not in blocks:
+                blocks.append(block)
+        return tuple(blocks)
 
     def _consume_peer_fin(self, now: int) -> bool:
         """Act on the peer's FIN once every byte before it has been delivered."""
@@ -1193,6 +1313,10 @@ class Tcb:
             if seq_gt(end, self.snd_max):
                 self.snd_max = end
 
+        # Only on pure ACKs; see the module docstring. A FIN carries no
+        # payload either, so it reports what is held like any other ACK.
+        reporting = bool(self._sack_ranges) and bool(flags & Flag.ACK) and not flags & Flag.RST
+        sack_blocks = self._sack_blocks() if reporting and not payload else ()
         self.pending_segments.append(
             TcpSegment(
                 source_port=self.local_port,
@@ -1206,10 +1330,14 @@ class Tcb:
                 window_scale=(
                     self.offered_wscale if syn_options and self.config.window_scaling else None
                 ),
+                sack_permitted=syn_options and self.config.sack,
+                sack_blocks=sack_blocks,
             )
         )
-        if flags & Flag.ACK:
-            # Whatever else this segment was for, it carried the ACK.
+        if flags & Flag.ACK and not (reporting and payload):
+            # Whatever else this segment was for, it carried the ACK -- unless
+            # it carried data while blocks were owed, which only a pure ACK
+            # can report.
             self.ack_deadline = None
             self._segments_since_ack = 0
 

@@ -30,6 +30,11 @@ REMOTE_IP = "10.221.188.32"
 
 CASES = {
     "syn with options": dict(flags=Flag.SYN, mss=1366, window_scale=4),
+    "syn offering sack": dict(flags=Flag.SYN, mss=1366, window_scale=4, sack_permitted=True),
+    "ack with one sack block": dict(flags=Flag.ACK, sack_blocks=((0xFFFFFFF8, 0x10),)),
+    "ack with four sack blocks": dict(
+        flags=Flag.ACK, sack_blocks=((10, 20), (30, 40), (50, 60), (70, 80))
+    ),
     "syn with mss only": dict(flags=Flag.SYN, mss=536),
     "bare ack": dict(flags=Flag.ACK),
     "data": dict(flags=Flag.ACK | Flag.PSH, payload=bytes(range(256)) * 5 + b"odd"),

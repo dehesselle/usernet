@@ -149,6 +149,12 @@ class PacketTrace:
             options += f" ws={segment.window_scale}"
         if segment.sack_permitted:
             options += " sackOK"
+        if segment.sack_blocks:
+            blocks = ",".join(
+                f"{self._relative(reverse, left)}-{self._relative(reverse, right)}"
+                for left, right in segment.sack_blocks
+            )
+            options += f" sack={blocks}"
 
         return (
             f"tcp  {source}:{segment.source_port} > "

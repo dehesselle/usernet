@@ -327,6 +327,8 @@ The methods follow `NetworkBackend` in
   tests. It handles in-order data only and acknowledges immediately.
   `usernet.testing.peer.http_handler(body, status="200 OK")` answers one HTTP
   request. Use `stream_factory` for endpoints that keep state per connection.
+  It accepts SACK when the client offers it and ignores the blocks;
+  `sack_permitted=False` declines it.
 - `usernet.testing.pipes.pipes()` is a context manager that yields `Pipes`:
   OS pipes standing in for stdin and stdout, for testing commands built on
   `usernet.runtime.stdio.StdioBridge`.

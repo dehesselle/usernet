@@ -18,6 +18,7 @@ These are per connection unless marked otherwise. The values come from
 | Throughput ceiling | buffer ÷ RTT | 1 MiB at 150 ms is about 3.6 MB/s on a real kernel. Only a larger buffer raises it. |
 | MSS offered | link MTU − 40 | Also clamped to the peer's MSS, and lowered by ICMP "fragmentation needed". |
 | Window scaling | on | Without it the advertised window could not exceed 64 KiB. |
+| SACK | on, as a receiver | Offered in every SYN. If the peer echoes it, ACKs report up to four blocks of out-of-order data, so the peer resends only what is missing. Our own retransmission ignores the peer's blocks. |
 | Initial congestion window | 10 segments | IW10, RFC 6928. |
 | Out-of-order segments held | max(4096, buffer ÷ 536 + 64) | Bounds the list. The memory is already bounded by the window. |
 | Sockets per stack | 512 | `tcp_connect` raises `NetworkError` beyond this. Worst case memory is 512 × 1 MiB receive buffer. |
@@ -34,7 +35,7 @@ These are per connection unless marked otherwise. The values come from
 | SOCKS handshake timeout | 10 s | `Socks5Server(handshake_timeout=...)`. A client that hasn't sent its request by then is disconnected. |
 | SOCKS shutdown grace | 2 s | Open relays get this long to finish before they are cancelled. |
 
-Nagle is off. Received checksums are verified at every layer and failures are
+Nagle and TCP timestamps are off. Received checksums are verified at every layer and failures are
 dropped. IP fragments are never sent (DF is set and segments fit the MTU), and
 received fragments are dropped.
 

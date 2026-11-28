@@ -372,6 +372,8 @@ class PyStack:
                     payload=segment.payload,
                     mss=segment.mss,
                     window_scale=segment.window_scale,
+                    sack_permitted=segment.sack_permitted,
+                    sack_blocks=segment.sack_blocks,
                     identification=self._next_ip_id(),
                 )
             )

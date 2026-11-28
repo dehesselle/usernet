@@ -35,6 +35,7 @@ def tcp_packet(
     payload: bytes = b"",
     mss: int | None = None,
     window_scale: int | None = None,
+    sack_blocks: tuple[tuple[int, int], ...] = (),
 ) -> bytes:
     segment = build_tcp(
         source_ip=source,
@@ -48,6 +49,7 @@ def tcp_packet(
         payload=payload,
         mss=mss,
         window_scale=window_scale,
+        sack_blocks=sack_blocks,
     )
     return build_ipv4(
         source=source,
@@ -96,6 +98,24 @@ def test_options_are_shown_because_a_missing_one_is_the_bug() -> None:
     text = trace.dump("x")
     assert "mss=1460 ws=3" in text
     assert "ws=7" in text
+
+
+def test_sack_blocks_are_relative_to_the_data_they_report() -> None:
+    """Our blocks name the kernel's bytes, so they count from its ISN, like
+    our ACK field does."""
+    trace = PacketTrace()
+    handshake(trace)
+    trace.record(
+        True,
+        tcp_packet(
+            seq=1_000_001,
+            ack=2_000_001,
+            flags=Flag.ACK,
+            sack_blocks=((2_001_461, 2_002_921), (2_004_381, 2_005_841)),
+        ),
+    )
+    assert "ack=1 " in trace.lines()[-1]
+    assert "sack=1461-2921,4381-5841" in trace.lines()[-1]
 
 
 def test_flags_are_rendered_as_letters() -> None:

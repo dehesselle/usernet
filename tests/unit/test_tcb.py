@@ -85,6 +85,7 @@ class Harness:
         window: int = 65535,
         mss: int | None = None,
         window_scale: int | None = None,
+        sack_permitted: bool = False,
     ) -> None:
         self.tcb.on_segment(
             TcpSegment(
@@ -97,6 +98,7 @@ class Harness:
                 payload=payload,
                 mss=mss,
                 window_scale=window_scale,
+                sack_permitted=sack_permitted,
             ),
             self.now,
         )
@@ -110,6 +112,7 @@ class Harness:
         rtt_ms: int = 0,
         window: int = 65535,
         window_scale: int | None = None,
+        sack_permitted: bool = False,
     ) -> None:
         """Complete a handshake, optionally taking ``rtt_ms`` to do it.
 
@@ -127,6 +130,7 @@ class Harness:
             mss=peer_mss,
             window=window,
             window_scale=window_scale,
+            sack_permitted=sack_permitted,
         )
         self.sent()
         self.events()
@@ -1178,6 +1182,153 @@ def test_a_fin_behind_a_gap_waits_for_the_gap(h: Harness) -> None:
     assert h.tcb.state is State.CLOSE_WAIT
     assert h.tcb.recv(100) == b"headtail"
     assert h.one().ack == seq_add(base, 9)
+
+
+# --- selective acknowledgement ---------------------------------------------
+
+
+def test_our_syn_offers_sack(h: Harness) -> None:
+    h.tcb.connect(h.now)
+    assert h.one().sack_permitted
+
+
+def test_the_sack_seam_withdraws_the_offer() -> None:
+    h = Harness(sack=False)
+    h.tcb.connect(h.now)
+    assert not h.one().sack_permitted
+    h.peer(
+        seq=PEER_ISN, ack=seq_add(ISN, 1), flags=Flag.SYN | Flag.ACK, mss=1460, sack_permitted=True
+    )
+    assert not h.tcb.sack_enabled, "used SACK without having offered it"
+
+
+def test_no_blocks_unless_the_peer_echoed_sack(h: Harness) -> None:
+    """RFC 2018 2: blocks may be sent only once both SYNs carried the option."""
+    h.establish(sack_permitted=False)
+    base = seq_add(PEER_ISN, 1)
+    h.peer(seq=seq_add(base, 500), ack=seq_add(ISN, 1), flags=Flag.ACK, payload=b"y" * 500)
+
+    assert not h.tcb.sack_enabled
+    assert h.one().sack_blocks == ()
+
+
+class Rfc2018:
+    """RFC 2018 section 3's examples: eight 500-byte segments from 5000.
+
+    The RFC numbers sequence space from 5000, so ``at`` maps its numbers onto
+    the peer's, and ``offsets`` maps reported blocks back.
+    """
+
+    def __init__(self) -> None:
+        self.h = Harness()
+        self.h.establish(sack_permitted=True)
+        self.base = seq_add(PEER_ISN, 1)
+
+    def at(self, number: int) -> int:
+        return seq_add(self.base, number - 5000)
+
+    def arrives(self, number: int) -> TcpSegment:
+        self.h.peer(seq=self.at(number), ack=seq_add(ISN, 1), flags=Flag.ACK, payload=b"s" * 500)
+        self.h.let_ack_fire()
+        return self.h.one()
+
+    def offsets(self, ack: TcpSegment) -> tuple[int, list[tuple[int, int]]]:
+        def number(seq: int) -> int:
+            return (seq - self.base) % 2**32 + 5000
+
+        return number(ack.ack), [(number(left), number(right)) for left, right in ack.sack_blocks]
+
+
+def test_rfc_2018_one_lost_segment_grows_one_block() -> None:
+    """Section 3, case 2: the first segment lost, the other seven arrive."""
+    r = Rfc2018()
+    for index, number in enumerate(range(5500, 9000, 500)):
+        assert r.offsets(r.arrives(number)) == (5000, [(5500, number + 500)]), index
+
+
+def test_rfc_2018_every_other_segment_lost() -> None:
+    """Section 3, case 3: segments 2, 4, 6 and 8 lost; then 4 arrives, then 2."""
+    r = Rfc2018()
+    assert r.offsets(r.arrives(5000)) == (5500, [])
+    assert r.offsets(r.arrives(6000)) == (5500, [(6000, 6500)])
+    assert r.offsets(r.arrives(7000)) == (5500, [(7000, 7500), (6000, 6500)])
+    assert r.offsets(r.arrives(8000)) == (5500, [(8000, 8500), (7000, 7500), (6000, 6500)])
+    # The fourth segment joins the second and third blocks, and the joined
+    # block leads, because it holds the segment that triggered the ACK.
+    assert r.offsets(r.arrives(6500)) == (5500, [(6000, 7500), (8000, 8500)])
+    # The second fills the first hole, and the ACK moves past all it joined.
+    assert r.offsets(r.arrives(5500)) == (7500, [(8000, 8500)])
+
+
+def test_at_most_four_blocks_latest_first() -> None:
+    """Without timestamps four blocks fit (RFC 2018 3). The newest arrival's
+    block leads, and the ones before it follow, so each block is repeated in
+    several ACKs and survives a lost one."""
+    r = Rfc2018()
+    for number in (5500, 6500, 7500, 8500, 9500):
+        ack = r.arrives(number)
+    assert r.offsets(ack) == (
+        5000,
+        [(9500, 10000), (8500, 9000), (7500, 8000), (6500, 7000)],
+    )
+
+
+def test_a_resent_held_segment_leads_the_blocks() -> None:
+    """A duplicate of something already held still triggered this ACK, so
+    its block is the one RFC 2018 4 puts first."""
+    r = Rfc2018()
+    for number in (5500, 6500, 7500):
+        r.arrives(number)
+    assert r.offsets(r.arrives(5500)) == (5000, [(5500, 6000), (7500, 8000), (6500, 7000)])
+
+
+def test_blocks_go_on_pure_acks_and_data_does_not_carry_the_ack_away() -> None:
+    """A data segment keeps its whole MSS, so it carries no blocks. The ACK
+    owed for the arrival must still go out as a pure ACK after it, or a
+    connection sending while it receives would never report a block."""
+    h = Harness()
+    h.establish(sack_permitted=True)
+    h.tcb.send(b"request", h.now)
+    h.sent()
+    base = seq_add(PEER_ISN, 1)
+    h.tcb.send(b"more", h.now)  # queued: unacknowledged data is in flight
+    h.peer(
+        seq=seq_add(base, 500),
+        ack=seq_add(ISN, 1 + 7),  # acknowledges "request", so "more" goes out
+        flags=Flag.ACK,
+        payload=b"y" * 500,
+    )
+    data, ack = h.sent()
+
+    assert data.payload == b"more" and data.sack_blocks == ()
+    assert not ack.payload
+    assert ack.sack_blocks == ((seq_add(base, 500), seq_add(base, 1000)),)
+
+
+def test_a_reset_carries_no_blocks() -> None:
+    r = Rfc2018()
+    r.arrives(6000)
+    r.h.tcb.abort(r.h.now)
+    assert r.h.one().sack_blocks == ()
+
+
+def test_shedding_withdraws_the_shed_bytes_from_the_blocks() -> None:
+    """Shedding held data reneges on whatever was reported of it, which RFC
+    2018 8 allows; reporting it again afterwards would be a lie the sender
+    acts on. The overlapping test above is the one that makes us shed."""
+    h = Harness(rx_buffer=576)
+    h.establish(sack_permitted=True)
+    base = seq_add(PEER_ISN, 1)
+    for offset, length in ((574, 2), (482, 94), (0, 481)):
+        h.peer(
+            seq=seq_add(base, offset), ack=seq_add(ISN, 1), flags=Flag.ACK, payload=b"o" * length
+        )
+    last = h.sent()[-1]
+
+    assert h.tcb.ooo_dropped > 0, "nothing was shed, so nothing was proven"
+    held = [(seq, seq_add(seq, len(payload))) for seq, payload in h.tcb._ooo]
+    assert h.tcb._sack_ranges == held
+    assert set(last.sack_blocks) <= set(held)
 
 
 # --- congestion control ----------------------------------------------------
