@@ -23,12 +23,14 @@ import hashlib
 import os
 import random
 import time
+from collections.abc import AsyncIterator
 
 import pytest
 
 from tests.conformance.conftest import HOST_IP, STACK_IP, within
-from tests.conformance.test_kernel_tcp import Serve
+from tests.conformance.test_kernel_tcp import Serve, own_driver
 from tests.conformance.trace import PacketTrace
+from tests.conformance.tun import TunLink
 from usernet.runtime.driver import Driver
 
 SECONDS = float(os.environ.get("USERNET_CONFORMANCE_SOAK", "0"))
@@ -41,6 +43,24 @@ pytestmark = [
         not SECONDS, reason="long-running: set USERNET_CONFORMANCE_SOAK=<seconds> to run it"
     ),
 ]
+
+
+@pytest.fixture
+async def driver(link: TunLink) -> AsyncIterator[Driver]:
+    """A driver that tries to connect as long as Linux does.
+
+    The default -- four SYNs inside 15 s -- is the library's choice for an
+    interactive client. Under ``bottleneck`` the other seven workers keep the
+    64-packet queue nearly full, so about one SYN in twelve is dropped, and
+    across a thousand handshakes four in a row now and then were: a timeout
+    that says the test's queue was full, not that anything is wrong. Linux
+    retries a SYN six times, the last 63 s after the first, and so does this.
+    """
+    soak_driver = await own_driver(link, syn_retransmits=6, connect_timeout_ms=75_000)
+    try:
+        yield soak_driver
+    finally:
+        await soak_driver.aclose()
 
 
 def body(size: int, salt: int) -> bytes:
@@ -73,7 +93,7 @@ async def test_mixed_traffic_for_a_long_time(
         while time.monotonic() < deadline:
             up, down, salt = rng.choice(sizes), rng.choice(sizes), rng.randrange(2**32)
             outgoing = body(up, salt ^ 0xFFFF)
-            stream = await within(15, "a handshake", driver.connect(HOST_IP, port))
+            stream = await within(90, "a handshake", driver.connect(HOST_IP, port, timeout=80))
             # Looked up now: a connection that fails is gone from the stack.
             local = driver.stack._tcbs[stream._sid].local_port
             context = (
