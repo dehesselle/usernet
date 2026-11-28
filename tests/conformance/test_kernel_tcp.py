@@ -32,7 +32,7 @@ from usernet.errors import ConnectionRefused, NetworkError, ProtocolParseError
 from usernet.net.ipv4 import PROTO_TCP, parse_ipv4, verify_header_checksum
 from usernet.net.stack import StackConfig
 from usernet.net.tcb import TcbConfig
-from usernet.net.tcp import Flag, TcpSegment, parse_tcp, verify_tcp_checksum
+from usernet.net.tcp import Flag, TcpSegment, parse_tcp, seq_lt, verify_tcp_checksum
 from usernet.runtime.driver import Driver
 
 pytestmark = pytest.mark.linux_only
@@ -55,28 +55,35 @@ def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()[:16]
 
 
-def tcp_segments(trace: PacketTrace, *, outbound: bool | None = None) -> Iterator[TcpSegment]:
-    """Every intact TCP segment in the trace, parsed off the wire.
+def intact_tcp(packet: bytes) -> TcpSegment | None:
+    """The TCP segment in ``packet``, or None if it is anything else.
 
-    The trace sees what netem's corrupt profile damaged as it arrived, before
-    the stack drops it. Skipping it here, by the same checks, keeps a flipped
-    bit from crashing a test or lending it a window nobody sent.
+    The kernel sends IPv6 on the device now and then -- router solicitations,
+    MLD -- which is none of these tests' business. And netem's corrupt profile
+    damages packets before the stack drops them; skipping those by the same
+    checks keeps a flipped bit from crashing a test or lending it a window
+    nobody sent.
     """
+    if packet[0] >> 4 != 4:
+        return None
+    try:
+        header, body = parse_ipv4(packet)
+        if header.protocol != PROTO_TCP or not verify_header_checksum(packet):
+            return None
+        if not verify_tcp_checksum(header.source, header.destination, body):
+            return None
+        return parse_tcp(body)
+    except ProtocolParseError:
+        return None
+
+
+def tcp_segments(trace: PacketTrace, *, outbound: bool | None = None) -> Iterator[TcpSegment]:
+    """Every intact TCP segment in the trace, parsed off the wire."""
     for was_outbound, packet in trace.packets:
         if outbound is not None and was_outbound != outbound:
             continue
-        # The kernel sends IPv6 on the device now and then -- router
-        # solicitations, MLD -- which is none of these tests' business.
-        if packet[0] >> 4 != 4:
-            continue
-        try:
-            header, body = parse_ipv4(packet)
-            if header.protocol != PROTO_TCP or not verify_header_checksum(packet):
-                continue
-            if verify_tcp_checksum(header.source, header.destination, body):
-                yield parse_tcp(body)
-        except ProtocolParseError:
-            continue
+        if (segment := intact_tcp(packet)) is not None:
+            yield segment
 
 
 def kernel_mss(trace: PacketTrace) -> int:
@@ -522,6 +529,86 @@ async def test_the_kernel_waits_on_our_closed_window_and_resumes(
     assert digest(bytes(received)) == digest(body), "the bytes arrived corrupted or reordered"
     windows = [s.window for s in tcp_segments(trace, outbound=True) if not s.has(Flag.SYN)]
     assert 0 in windows, "our window never shut, so nothing was proven"
+
+
+@pytest.mark.timeout(120)
+async def test_the_kernels_probes_recover_a_lost_window_update(link: TunLink, serve: Serve) -> None:
+    """The window update that reopens our window is a bare ACK, and nobody
+    retransmits a bare ACK. Here every one is lost, so the kernel's probes
+    -- an empty segment one byte behind what we acknowledged -- are its only
+    way to learn the window opened. Unanswered, it probes until it gives up,
+    and an application socket already closed is then dropped without a word:
+    the transfer stalls, and our next ACK draws a RST."""
+    # A bare ACK that only raises the window is lost, unless it goes out in
+    # the driver pass that took in a kernel probe -- the answer to it. The
+    # driver flushes its output in the same pass as it reads its input, and a
+    # window update prompted by the application reading goes out in a pass of
+    # its own, so this tells the two apart. A lost update is never recorded,
+    # so it is missing from the trace too.
+    acked: dict[int, tuple[int, int]] = {}  # our port -> (ack, window) last sent
+    probed = False
+    dropped = answered = 0
+    send, take_inbound = link.send, link.take_inbound
+
+    def lose_window_updates(packet: bytes) -> None:
+        nonlocal dropped, answered
+        segment = intact_tcp(packet)
+        if segment is not None:
+            before = acked.get(segment.source_port)
+            update = (
+                before is not None
+                and segment.flags == Flag.ACK
+                and not segment.payload
+                and segment.ack == before[0]
+                and segment.window > before[1]
+            )
+            if update and not probed:
+                dropped += 1
+                return
+            answered += update
+            acked[segment.source_port] = (segment.ack, segment.window)
+        send(packet)
+
+    def watch_for_probes() -> list[bytes]:
+        nonlocal probed
+        packets = take_inbound()
+        probed = False
+        for packet in packets:
+            segment = intact_tcp(packet)
+            if segment is None:
+                continue
+            ours = acked.get(segment.destination_port)
+            if ours is not None and not segment.payload and seq_lt(segment.seq, ours[0]):
+                probed = True
+        return packets
+
+    link.send = lose_window_updates  # type: ignore[method-assign]
+    link.take_inbound = watch_for_probes  # type: ignore[method-assign]
+    driver = await own_driver(link, rx_buffer=16 * 1024, tx_buffer=16 * 1024)
+    try:
+        size = 128 * 1024
+        body = payload(size)
+
+        async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            writer.write(body)
+            await writer.drain()
+            writer.close()
+
+        port = await within(5, "the listener", serve(handler))
+        stream = await within(10, "the handshake", driver.connect(HOST_IP, port))
+        received = bytearray()
+        await asyncio.sleep(1)
+        while chunk := await within(30, "the kernel to probe and resume", stream.read(4096)):
+            received += chunk
+            if len(received) % (32 * 1024) < len(chunk):
+                await asyncio.sleep(1)
+    finally:
+        await driver.aclose()
+
+    assert dropped > 0, "no window update was lost, so nothing was proven"
+    assert answered > 0, "the kernel resumed without our answering a probe"
+    assert len(received) == size, f"received {len(received)} of {size} bytes"
+    assert digest(bytes(received)) == digest(body), "the bytes arrived corrupted or reordered"
 
 
 # --- endings and silences ----------------------------------------------------

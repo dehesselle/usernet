@@ -45,7 +45,7 @@ from hypothesis.stateful import (
 )
 
 from usernet.errors import ConnectionRefused, ConnectionReset, ConnectionTimeout, NetworkError
-from usernet.net.tcb import State, Tcb, TcbConfig
+from usernet.net.tcb import OUT_OF_WINDOW_ACK_INTERVAL_MS, State, Tcb, TcbConfig
 from usernet.net.tcp import (
     MAX_WINDOW,
     MAX_WINDOW_SCALE,
@@ -464,6 +464,22 @@ class TcbAgainstAnything(RuleBasedStateMachine):
         assert challenge.flags == Flag.ACK
         assert challenge.seq == tcb.snd_nxt
         assert challenge.ack == tcb.rcv_nxt
+        self.settle()
+
+    @precondition(lambda self: self.tcb.state in SYNCHRONIZED)
+    @rule(window=windows)
+    def peer_probes_like_linux(self, window: int) -> None:
+        """Linux's zero-window probe and keepalive: nothing, at one before the
+        last byte we acknowledged. RFC 9293 3.10.7.4 has it answered with an
+        ACK, rate limited, and without one a lost window update leaves the
+        peer probing until it gives up."""
+        tcb = self.tcb
+        due = tcb._oow_ack_at is None or self.now - tcb._oow_ack_at >= OUT_OF_WINDOW_ACK_INTERVAL_MS
+        self.receive(self.peer_segment(offset=self.our_ack - 1, flags=0, window=window))
+        if due:
+            assert any(s.has(Flag.ACK) and s.ack == tcb.rcv_nxt for s in tcb.pending_segments), (
+                "a Linux window probe went unanswered"
+            )
         self.settle()
 
     @precondition(lambda self: self.tcb.state in SYNCHRONIZED)

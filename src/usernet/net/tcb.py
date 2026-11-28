@@ -61,6 +61,10 @@ INFINITE_SSTHRESH = 0x7FFFFFFF
 # custom buffer without reaching into the dataclass for its default.
 DEFAULT_MAX_OOO_SEGMENTS = 4096
 
+# At most one ACK per this interval in answer to empty out-of-window segments.
+# Linux's tcp_invalid_ratelimit default; see Tcb._answer_out_of_window.
+OUT_OF_WINDOW_ACK_INTERVAL_MS = 500
+
 
 class State(Enum):
     CLOSED = auto()
@@ -254,6 +258,9 @@ class Tcb:
     intact and asked the peer to send it again.
     """
     _peer_fin_seq: int | None = None
+    _oow_ack_at: int | None = None
+    """When an out-of-window segment was last answered; see
+    :meth:`_answer_out_of_window`."""
     _segments_since_ack: int = 0
     _write_blocked: bool = False
 
@@ -440,6 +447,8 @@ class Tcb:
 
         if segment.segment_length > 0 or segment.has(Flag.FIN):
             self._on_data(segment, now)
+        elif self._outside_window(segment.seq):
+            self._answer_out_of_window(now)
 
         self._pump(now)
         self._flush_ack(now)
@@ -682,6 +691,38 @@ class Tcb:
             self._segments_since_ack += 1
             # Acknowledge at least every second full-sized segment.
             self._schedule_ack(now, immediate=self._segments_since_ack >= 2)
+
+    def _outside_window(self, seq: int) -> bool:
+        """Whether an empty segment's ``seq`` is behind RCV.NXT or past the
+        window's right edge -- unacceptable by RFC 9293 3.10.7.4.
+
+        The right edge itself is allowed: a peer that has filled the window
+        sends its pure ACKs from there, and nothing is wrong with them.
+        """
+        right_edge = seq_add(self.rcv_nxt, self.recv_window)
+        return seq_lt(seq, self.rcv_nxt) or seq_gt(seq, right_edge)
+
+    def _answer_out_of_window(self, now: int) -> None:
+        """RFC 9293 3.10.7.4: an unacceptable segment gets an ACK in reply.
+
+        Data segments get theirs from _on_data; this is for the empty ones,
+        and one form matters above all. Linux probes a zero window, and checks
+        a connection with keepalive, by sending nothing at SND.UNA - 1, which
+        only an answer makes useful. The window update that reopens our window
+        is a bare ACK nobody retransmits; without these answers, losing it
+        leaves the kernel probing into silence until it gives up. A socket its
+        application has already closed, still draining what it wrote, is then
+        dropped without a word, and our next ACK draws the listener's RST.
+
+        Rate limited, as Linux does with tcp_invalid_ratelimit. Two ends that
+        have lost sync can each find the other's ACKs unacceptable, and
+        answering every one would make them ping-pong for ever. One answer per
+        interval is plenty for a prober, whose probes back off from an RTO.
+        """
+        if self._oow_ack_at is not None and now - self._oow_ack_at < OUT_OF_WINDOW_ACK_INTERVAL_MS:
+            return
+        self._oow_ack_at = now
+        self._schedule_ack(now, immediate=True)
 
     def _trim(self, seq: int, payload: bytes) -> tuple[int, bytes]:
         """Clip a payload to the part that is both new and inside the window."""

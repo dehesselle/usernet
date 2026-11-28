@@ -66,6 +66,12 @@ received fragments are dropped.
   the next one we expect. Elsewhere in the receive window it gets a challenge
   ACK, which a genuine peer answers with a RST that does match (RFC 5961). Out
   of the window it is ignored.
+- **An empty segment outside the receive window** gets an ACK, at most one
+  per 500 ms (RFC 9293 3.10.7.4). This is how Linux probes our closed window
+  and sends keepalives: an empty segment one byte behind what we have
+  acknowledged. If our window update is lost, these answers are what get the
+  peer sending again. The rate limit keeps two peers that have lost sync from
+  answering each other's ACKs for ever.
 - **ICMP errors** count only if the segment they quote is still in flight
   (RFC 5927). Others are dropped as `icmp-stale`.
 - **ICMP "fragmentation needed".** The connection's MSS is lowered and

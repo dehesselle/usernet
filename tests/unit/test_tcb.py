@@ -1580,6 +1580,60 @@ def test_reading_reopens_a_closed_window_immediately() -> None:
     assert h.one().window == 100
 
 
+def linux_probe(h: Harness, received: int) -> None:
+    """What Linux sends to probe a zero window, and as a keepalive: nothing,
+    at one before the last byte we acknowledged."""
+    h.peer(seq=seq_add(PEER_ISN, received), ack=seq_add(ISN, 1), flags=Flag.ACK)
+
+
+@pytest.mark.parametrize("read", [False, True], ids=["window-shut", "window-open"])
+def test_a_linux_window_probe_is_answered(read: bool) -> None:
+    """RFC 9293 3.10.7.4. The window update that reopens our window is a bare
+    ACK, and when it is lost the peer's probes are all that is left. Unanswered,
+    the peer probes until it gives up on the connection."""
+    h = Harness(rx_buffer=100)
+    h.establish()
+    h.peer(seq=seq_add(PEER_ISN, 1), ack=seq_add(ISN, 1), flags=Flag.ACK, payload=b"c" * 100)
+    h.sent()
+    if read:
+        h.tcb.recv(100, h.now)
+        h.sent()  # the window update, lost
+
+    linux_probe(h, 100)
+
+    answer = h.one()
+    assert answer.flags == Flag.ACK
+    assert answer.seq == seq_add(ISN, 1)
+    assert answer.ack == seq_add(PEER_ISN, 101)
+    assert answer.window == (100 if read else 0)
+
+
+def test_out_of_window_answers_are_rate_limited(h: Harness) -> None:
+    """Two ends out of sync can each find the other's ACKs unacceptable, and
+    must not answer each other for ever."""
+    h.establish()
+    linux_probe(h, 0)
+    assert len(h.sent()) == 1
+
+    h.now += 100
+    linux_probe(h, 0)
+    assert h.sent() == []
+
+    h.now += 400
+    linux_probe(h, 0)
+    assert len(h.sent()) == 1
+
+
+def test_a_pure_ack_in_the_window_is_not_answered(h: Harness) -> None:
+    """At RCV.NXT, or further on because data before it is still in flight:
+    either is an ordinary ACK, and answering it would double the ACK traffic."""
+    h.establish()
+    for offset in (1, 1000):
+        h.peer(seq=seq_add(PEER_ISN, offset), ack=seq_add(ISN, 1), flags=Flag.ACK)
+        h.advance(1000)
+        assert h.sent() == []
+
+
 # --- transmit accounting ----------------------------------------------------
 
 
