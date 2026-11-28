@@ -53,7 +53,7 @@ all of them, one job each:
 | `reorder` | 20 ms, 25 % sent early | Reassembly, and reordering costing a duplicate ACK rather than a resend. |
 | `duplicate` | 20 ms, 5 % duplicated | Duplicates trimmed and never delivered twice. |
 | `corrupt` | 20 ms, 1 % with a flipped bit | The receive checksum, both ours and the kernel's. |
-| `bottleneck` | 20 ms at 10 Mbit/s, 64-packet queue | Loss from queue overflow, driven by our own sending rate. |
+| `bottleneck` | 20 ms at 10 Mbit/s, 64-packet queue on our side | Loss from queue overflow, driven by our own sending rate. |
 | `long-fat` | 100 ms, 0.5 % loss | A large window in flight: scaling, cwnd growth, recovery with a long RTT. |
 
 `impair.sh <delay> [loss]` still sets an arbitrary delay and loss, as `bench/run.py` does.
@@ -63,6 +63,12 @@ it degrades kernel→us and leaves our own packets untouched — which means our
 the code most likely to be wrong, is never exercised at all. The run looks impaired and
 tests half of what it appears to. `impair.sh` redirects ingress through an `ifb` device so
 both directions are degraded; that is what surfaced the two window bugs.
+
+Under `bottleneck`, only our side sits behind the short queue; the kernel's side gets the delay
+and rate with a deep queue. A full queue on the kernel's side tested Linux rather than us: the
+kernel's own send failed, which makes a failed SYN-ACK retransmission drop the half-open
+connection, and with the drop moved downstream a download crawled through Linux's RTO backoff
+instead, since we offer neither SACK nor timestamps. `impair.sh` explains both.
 
 `USERNET_TUN_NETEM=1` disables the packet-count assertions, which are meaningless once loss is
 deliberate. Everything else still has to hold — byte-exactness above all. **Both kinds of run
