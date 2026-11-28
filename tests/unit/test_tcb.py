@@ -826,6 +826,31 @@ def test_acknowledging_unsent_data_is_ignored(h: Harness) -> None:
     assert h.tcb.snd_una == before
 
 
+def test_a_newer_ack_brings_its_window_even_on_older_sequence_space(h: Harness) -> None:
+    """A peer that has sent its FIN acknowledges from one past it, and a
+    retransmission of the FIN goes out from the FIN itself -- older sequence
+    space, carrying the newest ACK and window. RFC 9293's SND.WL1 test alone
+    rejects that window, while the ACK still moves SND.UNA, and the usable
+    window counts from SND.UNA: the right edge slid right by what was
+    acknowledged, and we sent into a window the peer had closed. Linux takes
+    the window from any segment whose ACK is newer. Found by the stateful
+    suite."""
+    h.establish(window=0)
+    fin = seq_add(PEER_ISN, 1)
+    h.peer(seq=fin, ack=seq_add(ISN, 1), flags=Flag.FIN | Flag.ACK, window=0)
+    h.peer(seq=seq_add(fin, 1), ack=seq_add(ISN, 1), flags=Flag.ACK, window=2)
+    h.sent()
+    h.tcb.send(b"abcd", h.now)
+    assert [s.payload for s in h.sent() if s.payload] == [b"ab"]
+
+    # The ACK of those two bytes, with the window shut, is lost. The FIN's
+    # retransmission says the same.
+    h.peer(seq=fin, ack=seq_add(ISN, 3), flags=Flag.FIN | Flag.ACK, window=0)
+
+    assert h.tcb.snd_wnd == 0
+    assert not [s for s in h.sent() if s.payload], "sent past the edge the peer offered"
+
+
 def test_protocol_number_is_tcp() -> None:
     assert PROTO_TCP == 6
 

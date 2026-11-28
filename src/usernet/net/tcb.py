@@ -633,12 +633,23 @@ class Tcb:
         Without the ``snd_wl1``/``snd_wl2`` guard an old segment arriving late
         reinstates a stale window, and the connection either stalls or
         overruns the peer.
+
+        A newer ACK is also news, whatever the sequence number, as Linux has
+        it in tcp_may_update_window. A peer's ACKs only move forward in the
+        order it sends them, so a segment acknowledging more than the one
+        that set the window was sent after it -- a retransmission of old data
+        or of its FIN, carrying the window as it is now. Rejecting that
+        window while the ACK moves SND.UNA slides the right edge right by
+        what was acknowledged, past what the peer offered.
         """
-        if seq_lt(self.snd_wl1, segment.seq) or (
-            self.snd_wl1 == segment.seq and seq_leq(self.snd_wl2, segment.ack)
+        if (
+            seq_lt(self.snd_wl1, segment.seq)
+            or seq_gt(segment.ack, self.snd_wl2)
+            or (self.snd_wl1 == segment.seq and seq_leq(self.snd_wl2, segment.ack))
         ):
             self.snd_wnd = segment.window << self.snd_wscale
-            self.snd_wl1 = segment.seq
+            if seq_lt(self.snd_wl1, segment.seq):
+                self.snd_wl1 = segment.seq
             self.snd_wl2 = segment.ack
 
     # --- receive path ------------------------------------------------------
