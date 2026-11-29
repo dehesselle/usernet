@@ -568,11 +568,14 @@ async def test_the_kernels_probes_recover_a_lost_window_update(link: TunLink, se
     and an application socket already closed is then dropped without a word:
     the transfer stalls, and our next ACK draws a RST."""
     # A bare ACK that only raises the window is lost, unless it goes out in
-    # the driver pass that took in a kernel probe -- the answer to it. The
-    # driver flushes its output in the same pass as it reads its input, and a
-    # window update prompted by the application reading goes out in a pass of
-    # its own, so this tells the two apart. A lost update is never recorded,
-    # so it is missing from the trace too.
+    # the driver pass that took in a segment behind what we acknowledged --
+    # the answer to it. That is a probe, or, when the link lost our last ACK,
+    # the kernel resending data we already hold; losing the answer to that
+    # would stall the transfer for good, since nothing else would ever tell
+    # the kernel. The driver flushes its output in the same pass as it reads
+    # its input, and a window update prompted by the application reading
+    # goes out in a pass of its own, so this tells the two apart. A lost
+    # update is never recorded, so it is missing from the trace too.
     acked: dict[int, tuple[int, int]] = {}  # our port -> (ack, window) last sent
     probed = False
     dropped = answered = 0
@@ -606,7 +609,7 @@ async def test_the_kernels_probes_recover_a_lost_window_update(link: TunLink, se
             if segment is None:
                 continue
             ours = acked.get(segment.destination_port)
-            if ours is not None and not segment.payload and seq_lt(segment.seq, ours[0]):
+            if ours is not None and seq_lt(segment.seq, ours[0]):
                 probed = True
         return packets
 
